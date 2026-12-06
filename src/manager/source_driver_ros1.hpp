@@ -94,6 +94,7 @@ protected:
   std::shared_ptr<ros::NodeHandle> nh_;
   ros::Publisher pub_;
   std::string frame_id_;
+  std::string imu_frame_id_;
   // publish packet 
   ros::Publisher pkt_pub_;
   // packet sub
@@ -115,6 +116,7 @@ inline void SourceDriver::Init(const YAML::Node& config)
   DriveYamlParam yaml_param;
   yaml_param.GetDriveYamlParam(config, driver_param);
   frame_id_ = driver_param.input_param.frame_id;
+  YamlRead<std::string>(config["ros"], "ros_imu_frame_id", imu_frame_id_, frame_id_);
   ptp_utc_tai_offset = driver_param.input_param.ptp_utc_tai_offset;
 
   nh_ = std::unique_ptr<ros::NodeHandle>(new ros::NodeHandle());
@@ -315,7 +317,7 @@ inline sensor_msgs::Imu SourceDriver::ToRosMsg(const LidarImuData &imu_config_)
   } else {
     printf("ros1 does not support timestamps greater than 19 January 2038 03:14:07 (now %lf)\n", utc_time);
   }
-  ros_msg.header.frame_id = frame_id_;
+  ros_msg.header.frame_id = imu_frame_id_;
   ros_msg.linear_acceleration.x = From_g_To_ms2(imu_config_.imu_accel_x);
   ros_msg.linear_acceleration.y = From_g_To_ms2(imu_config_.imu_accel_y);
   ros_msg.linear_acceleration.z = From_g_To_ms2(imu_config_.imu_accel_z);
