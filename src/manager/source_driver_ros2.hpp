@@ -45,6 +45,7 @@
 #include <hesai_ros_driver/msg/loss_packet.hpp>
 
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <chrono>
 #include <string>
@@ -308,6 +309,10 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
   // Parser stores column-major: frame.points[col * n_rings + ring]
   uint8_t* out_data = ros_msg.data.data();
   const int pt_step = ros_msg.point_step;
+  // The points of a packet share one timestamp: the offset is worked out when it
+  // changes, not for every point.
+  double last_timestamp = std::numeric_limits<double>::quiet_NaN();
+  uint32_t t_ns = 0u;
   for (uint32_t col = 0; col < n_cols; ++col) {
     for (uint16_t ring = 0; ring < n_rings; ++ring) {
       const size_t src_idx = static_cast<size_t>(col) * n_rings + ring;
@@ -320,8 +325,12 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
       *reinterpret_cast<float*>(dst + 8)  = point.z;
       *reinterpret_cast<float*>(dst + 12) = point.intensity;
       *reinterpret_cast<uint16_t*>(dst + 16) = ring;
-      double offset_s = (point.timestamp + ptp_utc_tai_offset) - scan_start_s;
-      *reinterpret_cast<uint32_t*>(dst + 18) = (offset_s > 0.0) ? static_cast<uint32_t>(offset_s * 1e9) : 0u;
+      if (point.timestamp != last_timestamp) {
+        last_timestamp = point.timestamp;
+        const double offset_s = (point.timestamp + ptp_utc_tai_offset) - scan_start_s;
+        t_ns = (offset_s > 0.0) ? static_cast<uint32_t>(offset_s * 1e9) : 0u;
+      }
+      *reinterpret_cast<uint32_t*>(dst + 18) = t_ns;
     }
   }
   // printf("HesaiLidar Runing Status [standby mode:%u]  |  [speed:%u]\n", frame.work_mode, frame.spin_speed);
