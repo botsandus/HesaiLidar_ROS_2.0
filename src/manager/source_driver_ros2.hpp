@@ -73,6 +73,10 @@ public:
   // ROS parameter "<ros_frame_id>.noise_level_filter", integer 0..64, 64 = off.
   void SetNoiseLevelFilter(int level);
   std::shared_ptr<rclcpp::Node> node_ptr_;
+  // The cloud of the scan being received: the parser builds it when the scan ends
+  // and it is published as it is (see ArmOrganizedTarget). Declared ahead of the
+  // driver so that it outlives the thread that writes to it.
+  std::vector<uint8_t> organized_cloud_;
   std::shared_ptr<HesaiLidarSdk<LidarPointXYZIRT>> driver_ptr_;
 
 protected:
@@ -82,6 +86,7 @@ protected:
   void RecievePacket(const hesai_ros_driver::msg::UdpFrame::SharedPtr msg);
   // Used to publish point clouds through 'ros_send_point_cloud_topic'
   void SendPointCloud(const LidarDecodedFrame<LidarPointXYZIRT>& msg);
+  void ArmOrganizedTarget(uint32_t n_rings, uint32_t n_cols);
   // Used to publish the original pcake through 'ros_send_packet_topic'
   void SendPacket(const UdpFrame_t&  ros_msg, double timestamp);
   // Used to publish the Correction file through 'ros_send_correction_topic'
@@ -255,6 +260,7 @@ inline void SourceDriver::SendPacket(const UdpFrame_t& msg, double timestamp)
 inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIRT>& msg)
 {
   auto ros_msg = std::make_unique<sensor_msgs::msg::PointCloud2>(ToRosMsg(msg, frame_id_));
+  ArmOrganizedTarget(ros_msg->height, ros_msg->width);
   rclcpp::Time stamp(ros_msg->header.stamp);
   pub_->publish(std::move(ros_msg));
   double delay = (node_ptr_->now() - stamp).seconds();
@@ -272,6 +278,23 @@ inline void SourceDriver::SendCorrection(const u8Array_t& msg)
 inline void SourceDriver::SendImuConfig(const LidarImuData& msg)
 {
   imu_pub_->publish(ToRosMsg(msg));
+}
+
+// Asks the parser to build the cloud of the next scan itself, for as many columns
+// as the scan that just ended had. Called from the scan callback, that is between
+// two scans and on the thread that decodes.
+inline void SourceDriver::ArmOrganizedTarget(uint32_t n_rings, uint32_t n_cols)
+{
+  auto& target = driver_ptr_->lidar_ptr_->frame_.organized;
+  target = hesai::lidar::OrganizedCloudTarget();
+  organized_cloud_.clear();
+  if (n_rings == 0 || n_cols == 0) {
+    return;
+  }
+  target.cloud = &organized_cloud_;
+  target.rows = n_rings;
+  target.cols = n_cols;
+  target.time_offset = ptp_utc_tai_offset;
 }
 
 inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFrame<LidarPointXYZIRT>& frame, const std::string& frame_id)
@@ -300,39 +323,63 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
   ros_msg.point_step = offset;
   ros_msg.row_step = n_cols * ros_msg.point_step;
   ros_msg.is_dense = false;
-  ros_msg.data.resize(static_cast<size_t>(n_rings) * n_cols * ros_msg.point_step);
+  // The parser built the first columns of the scan itself, in organized_cloud_
+  // (see ArmOrganizedTarget): all of them when the scan is no longer than the one
+  // before, which a JT128 scan is, give or take a lost packet.
+  const size_t pt_size = ros_msg.point_step;
+  const uint32_t direct_cols =
+    (frame.organized.cloud == &organized_cloud_ && frame.organized.rows == n_rings &&
+    frame.organized.cols_written <= n_cols &&
+    organized_cloud_.size() == static_cast<size_t>(n_rings) * frame.organized.cols_written * pt_size) ?
+    frame.organized.cols_written : 0u;
+  if (direct_cols == n_cols && n_cols > 0) {
+    ros_msg.data = std::move(organized_cloud_);
+    organized_cloud_.clear();
+  } else {
+    // First scan, another lidar model, or a scan longer than the last one: the
+    // columns the parser built are copied row by row, the others converted from
+    // frame.points.
+    ros_msg.data.resize(static_cast<size_t>(n_rings) * n_cols * pt_size);
+    for (uint16_t ring = 0; ring < n_rings && direct_cols > 0; ++ring) {
+      memcpy(
+        ros_msg.data.data() + static_cast<size_t>(ring) * n_cols * pt_size,
+        organized_cloud_.data() + static_cast<size_t>(ring) * direct_cols * pt_size,
+        static_cast<size_t>(direct_cols) * pt_size);
+    }
 
-  // Compute scan-start timestamp (first point, converted to UTC)
-  double scan_start_s = frame.points[0].timestamp + ptp_utc_tai_offset;
+    // Compute scan-start timestamp (first point, converted to UTC)
+    const double scan_start_s = frame.points[0].timestamp + ptp_utc_tai_offset;
 
-  // Write points in row-major order: output[ring * n_cols + col]
-  // Parser stores column-major: frame.points[col * n_rings + ring]
-  uint8_t* out_data = ros_msg.data.data();
-  const int pt_step = ros_msg.point_step;
-  // The points of a packet share one timestamp: the offset is worked out when it
-  // changes, not for every point.
-  double last_timestamp = std::numeric_limits<double>::quiet_NaN();
-  uint32_t t_ns = 0u;
-  for (uint32_t col = 0; col < n_cols; ++col) {
-    for (uint16_t ring = 0; ring < n_rings; ++ring) {
-      const size_t src_idx = static_cast<size_t>(col) * n_rings + ring;
-      const size_t dst_idx = static_cast<size_t>(ring) * n_cols + col;
-      const auto& point = frame.points[src_idx];
+    // Write points in row-major order: output[ring * n_cols + col]
+    // Parser stores column-major: frame.points[col * n_rings + ring]
+    uint8_t* out_data = ros_msg.data.data();
+    const int pt_step = ros_msg.point_step;
+    // The points of a packet share one timestamp: the offset is worked out when it
+    // changes, not for every point.
+    double last_timestamp = std::numeric_limits<double>::quiet_NaN();
+    uint32_t t_ns = 0u;
+    for (uint32_t col = direct_cols; col < n_cols; ++col) {
+      for (uint16_t ring = 0; ring < n_rings; ++ring) {
+        const size_t src_idx = static_cast<size_t>(col) * n_rings + ring;
+        const size_t dst_idx = static_cast<size_t>(ring) * n_cols + col;
+        const auto& point = frame.points[src_idx];
 
-      uint8_t* dst = out_data + dst_idx * pt_step;
-      *reinterpret_cast<float*>(dst + 0)  = point.x;
-      *reinterpret_cast<float*>(dst + 4)  = point.y;
-      *reinterpret_cast<float*>(dst + 8)  = point.z;
-      *reinterpret_cast<float*>(dst + 12) = point.intensity;
-      *reinterpret_cast<uint16_t*>(dst + 16) = ring;
-      if (point.timestamp != last_timestamp) {
-        last_timestamp = point.timestamp;
-        const double offset_s = (point.timestamp + ptp_utc_tai_offset) - scan_start_s;
-        t_ns = (offset_s > 0.0) ? static_cast<uint32_t>(offset_s * 1e9) : 0u;
+        uint8_t* dst = out_data + dst_idx * pt_step;
+        *reinterpret_cast<float*>(dst + 0)  = point.x;
+        *reinterpret_cast<float*>(dst + 4)  = point.y;
+        *reinterpret_cast<float*>(dst + 8)  = point.z;
+        *reinterpret_cast<float*>(dst + 12) = point.intensity;
+        *reinterpret_cast<uint16_t*>(dst + 16) = ring;
+        if (point.timestamp != last_timestamp) {
+          last_timestamp = point.timestamp;
+          const double offset_s = (point.timestamp + ptp_utc_tai_offset) - scan_start_s;
+          t_ns = (offset_s > 0.0) ? static_cast<uint32_t>(offset_s * 1e9) : 0u;
+        }
+        *reinterpret_cast<uint32_t*>(dst + 18) = t_ns;
       }
-      *reinterpret_cast<uint32_t*>(dst + 18) = t_ns;
     }
   }
+  const double scan_start_s = frame.points[0].timestamp + ptp_utc_tai_offset;
   // printf("HesaiLidar Runing Status [standby mode:%u]  |  [speed:%u]\n", frame.work_mode, frame.spin_speed);
   std::cout.flush();
   double utc_time = scan_start_s;
