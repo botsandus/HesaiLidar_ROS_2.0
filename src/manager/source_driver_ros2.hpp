@@ -205,8 +205,10 @@ protected:
   // The wanted settings, without those left as the lidar has them.
   LidarConfig wanted_lidar_config_;
   // Reads of the point cloud config the lidar did not answer in a row, each just
-  // after it answered Get Config Info: see FailOnLidarFirmware.
+  // after it answered Get Config Info: see FailOnLidarFirmware. Only counted until
+  // the lidar has given the config once: its firmware then has it.
   int point_cloud_config_refusals_ = 0;
+  bool point_cloud_config_read_ = false;
   // Logs that the lidar's firmware does not give the point cloud config, then exits.
   // error_code: the lidar's PTC error code, negative when the SDK got no valid answer,
   // 0 for an answer too short to hold the config.
@@ -459,7 +461,8 @@ inline bool SourceDriver::ReadLidarConfig(LidarConfig& config)
     const int result = ptc->QueryCommand(get_point_cloud_config, answer, kPTCSubCommand);
     if (result == 0 && ParseLidarPointCloudConfig(answer, config)) {
       point_cloud_config_refusals_ = 0;
-    } else if (++point_cloud_config_refusals_ >= kRefusalsBeforeFailure) {
+      point_cloud_config_read_ = true;
+    } else if (!point_cloud_config_read_ && ++point_cloud_config_refusals_ >= kRefusalsBeforeFailure) {
       // the lidar has just answered Get Config Info each time: it is not the link,
       // its firmware does not have the sub-command
       FailOnLidarFirmware(ptc, result == 0 ? 0 : ptc->ret_code_);
@@ -648,9 +651,22 @@ inline void SourceDriver::LidarConfigPollLoop()
         RCLCPP_WARN(node_ptr_->get_logger(), "%s lidar config (%s): the lidar has %s; writing the wanted settings (write %d of %d)",
                     frame_id_.c_str(), device_ip_address_.c_str(), found.c_str(), writes, kMaxWrites);
         WriteLidarConfig(config);
-        // what gets published is what the lidar reports after the write
+        // What gets published is what the lidar reports after the write. A JT128 told
+        // to leave standby answers nothing to that command and an error to every other
+        // one for about 14 s, so the read is tried again for a while.
+        constexpr int kReadTriesAfterWrite = 30;
         LidarConfig after;
-        if (ReadLidarConfig(after)) {
+        bool read_after = false;
+        for (int i = 0; i < kReadTriesAfterWrite && !read_after; ++i) {
+          read_after = ReadLidarConfig(after);
+          if (!read_after) {
+            lock.lock();
+            const bool stop = lidar_config_cv_.wait_for(lock, std::chrono::seconds(1), [this]() { return lidar_config_stop_; });
+            lock.unlock();
+            if (stop) break;
+          }
+        }
+        if (read_after) {
           config = after;
           differences = LidarConfigDifferences(config, writable);
         }
