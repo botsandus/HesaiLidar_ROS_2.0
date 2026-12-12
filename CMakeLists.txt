@@ -133,6 +133,7 @@ if($ENV{ROS_VERSION} MATCHES "2")
     find_package(ament_cmake_target_dependencies REQUIRED)
     find_package(sensor_msgs REQUIRED)
     find_package(std_msgs REQUIRED)
+    find_package(diagnostic_msgs REQUIRED)
     find_package(rclcpp_action REQUIRED)
     find_package(rclcpp_components REQUIRED)
     find_package(rosidl_typesupport_c REQUIRED)
@@ -240,6 +241,7 @@ if($ENV{ROS_VERSION} MATCHES "2")
     ${rcl_interfaces_TARGETS}
     ${std_msgs_TARGETS}
     ${sensor_msgs_TARGETS}
+    ${diagnostic_msgs_TARGETS}
   )
   
 if(($ENV{ROS_DISTRO} STREQUAL "lyrical") OR ($ENV{ROS_DISTRO} STREQUAL "kilted") OR ($ENV{ROS_DISTRO} STREQUAL "jazzy") OR ($ENV{ROS_DISTRO} STREQUAL "humble"))
@@ -292,6 +294,7 @@ endif()
     ${rcl_interfaces_TARGETS}
     ${std_msgs_TARGETS}
     ${sensor_msgs_TARGETS}
+    ${diagnostic_msgs_TARGETS}
     ${rclcpp_components_TARGETS}
   )
 

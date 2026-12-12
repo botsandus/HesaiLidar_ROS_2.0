@@ -33,6 +33,8 @@
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/u_int8_multi_array.hpp>
 #include <std_msgs/msg/float64.hpp>
+#include <diagnostic_msgs/msg/diagnostic_status.hpp>
+#include <diagnostic_msgs/msg/key_value.hpp>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
 #include <rcl_interfaces/msg/integer_range.hpp>
 #include <algorithm>
@@ -52,6 +54,9 @@
 #include <functional>
 #include <mutex>
 #include <vector>
+#include <condition_variable>
+#include <thread>
+#include <utility>
 #include <boost/thread.hpp>
 #include "source_drive_common.hpp"
 
@@ -72,6 +77,14 @@ public:
   // Live control of the JT128 noise gate (see DecoderParam::noise_level_filter):
   // ROS parameter "<ros_frame_id>.noise_level_filter", integer 0..64, 64 = off.
   void SetNoiseLevelFilter(int level);
+  // The settings stored in the lidar, as (name, value) in the order of the PTC Get
+  // Config Info payload: spin_rate, sync_enable, sync_angle, clock_source, udp_seq,
+  // trigger_method, return_mode, standby_mode.
+  typedef std::vector<std::pair<std::string, int>> LidarConfig;
+  // False when the payload is shorter than these fields.
+  static bool ParseLidarConfig(const u8Array_t& payload, LidarConfig& config);
+  // The value of a setting, -1 when the config does not hold it.
+  static int LidarConfigValue(const LidarConfig& config, const std::string& name);
   std::shared_ptr<rclcpp::Node> node_ptr_;
   // The cloud of the scan being received: the parser builds it when the scan ends
   // and it is published as it is (see ArmOrganizedTarget). Declared ahead of the
@@ -132,6 +145,41 @@ protected:
   rclcpp::TimerBase::SharedPtr delay_timer_;
   std::vector<double> delay_samples_;
   std::mutex delay_mutex_;
+
+  // Lidar settings the driver keeps as the launch file wants them. A lidar left at the
+  // Hesai defaults (phase lock off, angle-based trigger) streams at the right rate, so
+  // nothing shows it, but it scans every 100.3 ms and slides through the scans of the
+  // lidars locked on the PTP clock. Over the driver's PTC session, once it is open and
+  // then every lidar_config.poll_period seconds, the settings are read (Get Config
+  // Info), the wanted ones that differ are written (Set Trigger Method, Set Sync
+  // Angle) and read back, and the result is latched on ~/lidar_config.
+  // ROS parameters, read at start, -1 leaves the lidar's setting as it is:
+  //   lidar_config.sync_enable     phase lock, 0 off, 1 on
+  //   lidar_config.sync_angle      phase lock angle, in 0.01 deg, 0 to 35999
+  //   lidar_config.trigger_method  0 angle-based, 1 time-based
+  //   lidar_config.poll_period     seconds between two reads, 0 or less turns them off
+  void StartLidarConfigPoll(const DriverParam& driver_param);
+  void StopLidarConfigPoll();
+  void LidarConfigPollLoop();
+  // The driver's PTC client once it is open, else null.
+  std::shared_ptr<PtcClient> OpenPtcClient();
+  // False when the PTC session is not open or the lidar did not answer.
+  bool ReadLidarConfig(LidarConfig& config);
+  // The wanted settings the lidar does not have, as "name=value (wanted value)".
+  std::vector<std::string> LidarConfigDifferences(const LidarConfig& config) const;
+  // Writes the wanted settings that differ from config to the lidar.
+  void WriteLidarConfig(const LidarConfig& config);
+  void PublishLidarConfig(bool read_ok, const LidarConfig& config, const std::vector<std::string>& differences);
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticStatus>::SharedPtr lidar_config_pub_;
+  std::thread lidar_config_thread_;
+  std::mutex lidar_config_mutex_;
+  std::condition_variable lidar_config_cv_;
+  bool lidar_config_stop_ = false;
+  double lidar_config_poll_period_ = 60.0;
+  int wanted_sync_enable_ = -1;
+  int wanted_sync_angle_ = -1;
+  int wanted_trigger_method_ = -1;
+  std::string device_ip_address_;
 };
 inline void SourceDriver::Init(const YAML::Node& config)
 {
@@ -227,6 +275,244 @@ inline void SourceDriver::Init(const YAML::Node& config)
         if (p.get_name() == noise_level_param_name_) SetNoiseLevelFilter(static_cast<int>(p.as_int()));
       }
     });
+
+  StartLidarConfigPoll(driver_param);
+}
+
+inline void SourceDriver::StartLidarConfigPoll(const DriverParam& driver_param)
+{
+  // only a live lidar with a PTC session has settings to read
+  if (driver_param.input_param.source_type != DATA_FROM_LIDAR || !driver_param.input_param.is_use_ptc) {
+    return;
+  }
+  // an out-of-range wanted value is ignored: the driver must still start
+  const auto wanted = [this](const std::string& name, int max) {
+    if (!node_ptr_->has_parameter(name)) {
+      rcl_interfaces::msg::ParameterDescriptor desc;
+      desc.description = "Value the driver writes to the lidar when the lidar's differs; -1 leaves the lidar's";
+      desc.read_only = true;
+      node_ptr_->declare_parameter<int>(name, -1, desc);
+    }
+    const int value = static_cast<int>(node_ptr_->get_parameter(name).as_int());
+    if (value < -1 || value > max) {
+      RCLCPP_ERROR(node_ptr_->get_logger(), "%s: %s = %d is not in -1..%d, the lidar's setting is left as it is",
+                   frame_id_.c_str(), name.c_str(), value, max);
+      return -1;
+    }
+    return value;
+  };
+  wanted_sync_enable_ = wanted("lidar_config.sync_enable", 1);
+  wanted_sync_angle_ = wanted("lidar_config.sync_angle", 35999);
+  wanted_trigger_method_ = wanted("lidar_config.trigger_method", 1);
+  const std::string period_param_name = "lidar_config.poll_period";
+  if (!node_ptr_->has_parameter(period_param_name)) {
+    rcl_interfaces::msg::ParameterDescriptor desc;
+    desc.description = "Seconds between two reads of the lidar's stored settings (PTC Get Config Info), "
+                       "published on ~/lidar_config; 0 or less turns the reads and the writes off";
+    desc.read_only = true;
+    node_ptr_->declare_parameter<double>(period_param_name, lidar_config_poll_period_, desc);
+  }
+  lidar_config_poll_period_ = node_ptr_->get_parameter(period_param_name).as_double();
+  if (lidar_config_poll_period_ <= 0.0) {
+    return;
+  }
+  device_ip_address_ = driver_param.input_param.device_ip_address;
+  // latched: a node that starts after the driver still gets the last settings read
+  lidar_config_pub_ = node_ptr_->create_publisher<diagnostic_msgs::msg::DiagnosticStatus>(
+    "~/lidar_config", rclcpp::QoS(1).reliable().transient_local());
+  lidar_config_thread_ = std::thread(&SourceDriver::LidarConfigPollLoop, this);
+}
+
+inline void SourceDriver::StopLidarConfigPoll()
+{
+  {
+    std::lock_guard<std::mutex> lock(lidar_config_mutex_);
+    lidar_config_stop_ = true;
+  }
+  lidar_config_cv_.notify_all();
+  if (lidar_config_thread_.joinable()) {
+    lidar_config_thread_.join();
+  }
+}
+
+inline bool SourceDriver::ParseLidarConfig(const u8Array_t& payload, LidarConfig& config)
+{
+  // Get Config Info payload, big endian: ip, mask, gateway and destination ip (4 bytes
+  // each), destination port and gnss port (2 each), then the fields below. Read on
+  // JT128 firmware 15.AF.B0.00.02.Y; the same offsets are in the JT128 TCP API.
+  constexpr size_t kSpinRate = 20, kSyncEnable = 22, kSyncAngle = 23, kClockSource = 29, kUdpSeq = 30,
+                   kTriggerMethod = 31, kReturnMode = 32, kStandbyMode = 33;
+  if (payload.size() <= kStandbyMode) {
+    return false;
+  }
+  const auto u16 = [&payload](size_t at) { return (payload[at] << 8) | payload[at + 1]; };
+  config = {
+    {"spin_rate", u16(kSpinRate)},
+    {"sync_enable", payload[kSyncEnable]},
+    {"sync_angle", u16(kSyncAngle)},
+    {"clock_source", payload[kClockSource]},
+    {"udp_seq", payload[kUdpSeq]},
+    {"trigger_method", payload[kTriggerMethod]},
+    {"return_mode", payload[kReturnMode]},
+    {"standby_mode", payload[kStandbyMode]},
+  };
+  return true;
+}
+
+inline int SourceDriver::LidarConfigValue(const LidarConfig& config, const std::string& name)
+{
+  for (const auto& setting : config) {
+    if (setting.first == name) return setting.second;
+  }
+  return -1;
+}
+
+inline std::shared_ptr<PtcClient> SourceDriver::OpenPtcClient()
+{
+  // the SDK creates the PTC client on its init thread, before it sets this flag
+  if (!driver_ptr_ || !driver_ptr_->lidar_ptr_ || !driver_ptr_->lidar_ptr_->init_finish_[FaultMessParse]) {
+    return nullptr;
+  }
+  const std::shared_ptr<PtcClient> ptc = driver_ptr_->lidar_ptr_->ptc_client_;
+  return ptc && ptc->IsOpen() ? ptc : nullptr;
+}
+
+inline bool SourceDriver::ReadLidarConfig(LidarConfig& config)
+{
+  const std::shared_ptr<PtcClient> ptc = OpenPtcClient();
+  if (!ptc) {
+    return false;
+  }
+  constexpr uint8_t kPTCGetConfigInfo = 0x08;
+  u8Array_t request, payload;
+  return ptc->QueryCommand(request, payload, kPTCGetConfigInfo) == 0 && ParseLidarConfig(payload, config);
+}
+
+inline std::vector<std::string> SourceDriver::LidarConfigDifferences(const LidarConfig& config) const
+{
+  std::vector<std::string> differences;
+  const auto compare = [&](const std::string& name, int wanted) {
+    const int value = LidarConfigValue(config, name);
+    if (wanted >= 0 && value != wanted) {
+      differences.push_back(name + "=" + std::to_string(value) + " (wanted " + std::to_string(wanted) + ")");
+    }
+  };
+  compare("sync_enable", wanted_sync_enable_);
+  compare("sync_angle", wanted_sync_angle_);
+  compare("trigger_method", wanted_trigger_method_);
+  return differences;
+}
+
+inline void SourceDriver::WriteLidarConfig(const LidarConfig& config)
+{
+  const std::shared_ptr<PtcClient> ptc = OpenPtcClient();
+  if (!ptc) {
+    return;
+  }
+  if (wanted_trigger_method_ >= 0 && LidarConfigValue(config, "trigger_method") != wanted_trigger_method_) {
+    constexpr uint8_t kPTCSetTriggerMethod = 0x1B;
+    u8Array_t request{static_cast<uint8_t>(wanted_trigger_method_)}, response;
+    ptc->QueryCommand(request, response, kPTCSetTriggerMethod);
+  }
+  // Set Sync Angle writes the phase lock and its angle together: the one that is not
+  // wanted keeps the lidar's value
+  const int sync_enable = LidarConfigValue(config, "sync_enable");
+  const int sync_angle = LidarConfigValue(config, "sync_angle");
+  const int new_sync_enable = wanted_sync_enable_ >= 0 ? wanted_sync_enable_ : sync_enable;
+  const int new_sync_angle = wanted_sync_angle_ >= 0 ? wanted_sync_angle_ : sync_angle;
+  if (new_sync_enable != sync_enable || new_sync_angle != sync_angle) {
+    ptc->SetSyncAngle(static_cast<uint8_t>(new_sync_enable), static_cast<uint16_t>(new_sync_angle));
+  }
+}
+
+inline void SourceDriver::PublishLidarConfig(bool read_ok, const LidarConfig& config,
+                                             const std::vector<std::string>& differences)
+{
+  diagnostic_msgs::msg::DiagnosticStatus msg;
+  msg.name = frame_id_;
+  msg.hardware_id = device_ip_address_;
+  std::string summary;
+  for (const auto& setting : config) {
+    diagnostic_msgs::msg::KeyValue kv;
+    kv.key = setting.first;
+    kv.value = std::to_string(setting.second);
+    msg.values.push_back(kv);
+    summary += (summary.empty() ? "" : " ") + kv.key + "=" + kv.value;
+  }
+  if (!read_ok) {
+    msg.level = diagnostic_msgs::msg::DiagnosticStatus::STALE;
+    msg.message = "settings not read from the lidar (PTC)";
+    RCLCPP_WARN(node_ptr_->get_logger(), "%s lidar config (%s): no answer to PTC Get Config Info",
+                frame_id_.c_str(), device_ip_address_.c_str());
+  } else if (!differences.empty()) {
+    std::string kept;
+    for (const auto& difference : differences) kept += (kept.empty() ? "" : ", ") + difference;
+    msg.level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+    msg.message = "the lidar keeps " + kept;
+    RCLCPP_ERROR(node_ptr_->get_logger(), "%s lidar config (%s): %s; the lidar keeps %s",
+                 frame_id_.c_str(), device_ip_address_.c_str(), summary.c_str(), kept.c_str());
+  } else {
+    msg.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
+    msg.message = "settings read from the lidar";
+    RCLCPP_INFO(node_ptr_->get_logger(), "%s lidar config (%s): %s",
+                frame_id_.c_str(), device_ip_address_.c_str(), summary.c_str());
+  }
+  lidar_config_pub_->publish(msg);
+}
+
+inline void SourceDriver::LidarConfigPollLoop()
+{
+  // Until the first answer the lidar is asked every second (the PTC session opens
+  // during the driver's init), and a lidar that has not answered after this many
+  // tries is reported once. After that only a change is published: a failed read
+  // keeps the last settings read, since the PTC session does not reopen by itself.
+  constexpr int kTriesBeforeReport = 30;
+  // A lidar that keeps a setting after this many writes in a row is left alone, and
+  // reported, until the setting is seen as wanted again.
+  constexpr int kMaxWrites = 3;
+  LidarConfig published;
+  std::vector<std::string> published_differences;
+  bool has_read = false;
+  bool reported_unread = false;
+  int tries = 0;
+  int writes = 0;
+  std::unique_lock<std::mutex> lock(lidar_config_mutex_);
+  while (!lidar_config_stop_) {
+    lock.unlock();
+    LidarConfig config;
+    const bool read_ok = ReadLidarConfig(config);
+    if (read_ok) {
+      std::vector<std::string> differences = LidarConfigDifferences(config);
+      if (differences.empty()) {
+        writes = 0;
+      } else if (writes < kMaxWrites) {
+        ++writes;
+        std::string found;
+        for (const auto& difference : differences) found += (found.empty() ? "" : ", ") + difference;
+        RCLCPP_WARN(node_ptr_->get_logger(), "%s lidar config (%s): the lidar has %s; writing the wanted settings (write %d of %d)",
+                    frame_id_.c_str(), device_ip_address_.c_str(), found.c_str(), writes, kMaxWrites);
+        WriteLidarConfig(config);
+        // what gets published is what the lidar reports after the write
+        LidarConfig after;
+        if (ReadLidarConfig(after)) {
+          config = after;
+          differences = LidarConfigDifferences(config);
+        }
+      }
+      if (!has_read || config != published || differences != published_differences) {
+        PublishLidarConfig(true, config, differences);
+        published = config;
+        published_differences = differences;
+        has_read = true;
+      }
+    } else if (!has_read && !reported_unread && ++tries >= kTriesBeforeReport) {
+      PublishLidarConfig(false, config, {});
+      reported_unread = true;
+    }
+    lock.lock();
+    const double wait_s = has_read ? lidar_config_poll_period_ : 1.0;
+    lidar_config_cv_.wait_for(lock, std::chrono::duration<double>(wait_s), [this]() { return lidar_config_stop_; });
+  }
 }
 
 inline void SourceDriver::SetNoiseLevelFilter(int level)
@@ -249,6 +535,8 @@ inline SourceDriver::~SourceDriver()
 
 inline void SourceDriver::Stop()
 {
+  // the poll thread uses the driver's PTC client: end it before the driver goes
+  StopLidarConfigPoll();
   driver_ptr_->Stop();
 }
 
