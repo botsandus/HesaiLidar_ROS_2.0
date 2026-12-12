@@ -464,8 +464,9 @@ inline void SourceDriver::LidarConfigPollLoop()
 {
   // Until the first answer the lidar is asked every second (the PTC session opens
   // during the driver's init), and a lidar that has not answered after this many
-  // tries is reported once. After that only a change is published: a failed read
-  // keeps the last settings read, since the PTC session does not reopen by itself.
+  // tries is reported once. After that only a change or the result of a write is
+  // published: a failed read keeps the last settings read, since the PTC session
+  // does not reopen by itself.
   constexpr int kTriesBeforeReport = 30;
   // A lidar that keeps a setting after this many writes in a row is left alone, and
   // reported, until the setting is seen as wanted again.
@@ -483,10 +484,12 @@ inline void SourceDriver::LidarConfigPollLoop()
     const bool read_ok = ReadLidarConfig(config);
     if (read_ok) {
       std::vector<std::string> differences = LidarConfigDifferences(config);
+      bool wrote = false;
       if (differences.empty()) {
         writes = 0;
       } else if (writes < kMaxWrites) {
         ++writes;
+        wrote = true;
         std::string found;
         for (const auto& difference : differences) found += (found.empty() ? "" : ", ") + difference;
         RCLCPP_WARN(node_ptr_->get_logger(), "%s lidar config (%s): the lidar has %s; writing the wanted settings (write %d of %d)",
@@ -499,7 +502,9 @@ inline void SourceDriver::LidarConfigPollLoop()
           differences = LidarConfigDifferences(config);
         }
       }
-      if (!has_read || config != published || differences != published_differences) {
+      // a write is always followed by its result, also when it puts the lidar back
+      // to the settings published before
+      if (!has_read || wrote || config != published || differences != published_differences) {
         PublishLidarConfig(true, config, differences);
         published = config;
         published_differences = differences;
