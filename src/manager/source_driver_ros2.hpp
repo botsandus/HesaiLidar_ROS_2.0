@@ -107,8 +107,12 @@ protected:
   void ArmOrganizedTarget(uint32_t n_rings, uint32_t n_cols);
   // Used to publish the original pcake through 'ros_send_packet_topic'
   void SendPacket(const UdpFrame_t&  ros_msg, double timestamp);
-  // Used to publish the Correction file through 'ros_send_correction_topic'
-  void SendCorrection(const u8Array_t& msg);
+  // Publishes the angle correction table the lidar served on 'ros_send_correction_topic'.
+  // The topic is latched (transient local): a subscriber gets the table whenever it
+  // joins, so the table is published once, before the first cloud, and again only if
+  // it changes. Nothing is published while the driver has no table from the lidar
+  // (not read yet, or the driver fell back to 'correction_file_path').
+  void SendCorrection();
   // Used to publish the imu packet
   void SendImuConfig(const LidarImuData& msg);
 
@@ -137,11 +141,21 @@ protected:
   rclcpp::Publisher<hesai_ros_driver::msg::UdpFrame>::SharedPtr pkt_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_;
   rclcpp::Publisher<std_msgs::msg::UInt8MultiArray>::SharedPtr crt_pub_;
+  // The table last published on crt_pub_.
+  u8Array_t sent_correction_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
 
   //spin thread while recieve data from ROS topic
   boost::thread* subscription_spin_thread_;
   bool external_node_ = false;
+  // With 'require_correction' the SDK starts decoding only once the lidar's angle
+  // correction table is loaded, and its Start() waits for that: for ever when the
+  // lidar does not answer. In a component container that would hold this node's
+  // constructor, and with it the loading of every component after it, so the wait is
+  // made on a timer of the node instead (see Start()).
+  bool require_correction_ = false;
+  rclcpp::TimerBase::SharedPtr start_timer_;
+  std::mutex start_mutex_;
   std::string noise_level_param_name_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr noise_level_cb_handle_;
   double ptp_utc_tai_offset = 0;
@@ -221,6 +235,8 @@ inline void SourceDriver::Init(const YAML::Node& config)
   yaml_param.GetDriveYamlParam(config, driver_param);
   frame_id_ = driver_param.input_param.frame_id;
   ptp_utc_tai_offset = driver_param.input_param.ptp_utc_tai_offset;
+  require_correction_ = driver_param.input_param.require_correction;
+  device_ip_address_ = driver_param.input_param.device_ip_address;
 
   if (!node_ptr_) {
     node_ptr_.reset(new rclcpp::Node("hesai_ros_driver_node"));
@@ -241,7 +257,12 @@ inline void SourceDriver::Init(const YAML::Node& config)
   });
   if (driver_param.input_param.source_type == DATA_FROM_LIDAR) {
     if (driver_param.input_param.ros_send_correction_topic != NULL_TOPIC) {
-      crt_pub_ = node_ptr_->create_publisher<std_msgs::msg::UInt8MultiArray>(driver_param.input_param.ros_send_correction_topic, 10);
+      // Latched, see SendCorrection(). Kept out of intra-process comms, which do not
+      // hold a latched message for a late subscriber on every ROS distribution.
+      rclcpp::PublisherOptions crt_options;
+      crt_options.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+      crt_pub_ = node_ptr_->create_publisher<std_msgs::msg::UInt8MultiArray>(
+        driver_param.input_param.ros_send_correction_topic, rclcpp::QoS(1).reliable().transient_local(), crt_options);
     }
   }
   if (driver_param.input_param.send_packet_ros && driver_param.input_param.source_type != DATA_FROM_ROS_PACKET) {
@@ -266,16 +287,15 @@ inline void SourceDriver::Init(const YAML::Node& config)
   driver_param.decoder_param.enable_parser_thread = true;
   // driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendPointCloud, this, std::placeholders::_1));
   driver_ptr_->RegRecvCallback([this](const hesai::lidar::LidarDecodedFrame<hesai::lidar::LidarPointXYZIRT>& frame) {  
+    // the table first: a subscriber of both then has it before the first cloud is sent
+    this->SendCorrection();
     this->SendPointCloud(frame);  
   });  
   if(driver_param.input_param.send_packet_ros && driver_param.input_param.source_type != DATA_FROM_ROS_PACKET){
     driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendPacket, this, std::placeholders::_1, std::placeholders::_2)) ;
   }
-  if (driver_param.input_param.source_type == DATA_FROM_LIDAR) {
-    if (driver_param.input_param.ros_send_correction_topic != NULL_TOPIC) {
-      driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendCorrection, this, std::placeholders::_1));
-    }
-  } 
+  // The SDK's own correction callback (every 1000 scans) is not registered: the table
+  // is published from the frame callback above, see SendCorrection().
   driver_ptr_->RegRecvCallback(std::bind(&SourceDriver::SendImuConfig, this, std::placeholders::_1));
   if (!driver_ptr_->Init(driver_param))
   {
@@ -681,7 +701,31 @@ inline void SourceDriver::SetNoiseLevelFilter(int level)
 
 inline void SourceDriver::Start()
 {
-  driver_ptr_->Start();
+  if (!external_node_ || !require_correction_) {
+    driver_ptr_->Start();
+    return;
+  }
+  // see require_correction_
+  start_timer_ = node_ptr_->create_wall_timer(std::chrono::milliseconds(50), [this]() {
+    std::lock_guard<std::mutex> lock(start_mutex_);
+    if (!start_timer_) return;  // stopped
+    const auto* lidar = driver_ptr_->lidar_ptr_;
+    const bool failed = lidar->init_finish_[FailInit];
+    if (!failed && !lidar->init_finish_[PointCloudParse]) {
+      RCLCPP_WARN_THROTTLE(node_ptr_->get_logger(), *node_ptr_->get_clock(), 10000,
+                           "%s: waiting for the angle correction table of the lidar at %s, no cloud is published until then",
+                           frame_id_.c_str(), device_ip_address_.c_str());
+      return;
+    }
+    start_timer_->cancel();
+    if (failed) {
+      RCLCPP_FATAL(node_ptr_->get_logger(), "%s: the driver did not initialise (see its log above), no cloud will be published",
+                   frame_id_.c_str());
+      return;
+    }
+    // returns at once: what it waits for is there
+    driver_ptr_->Start();
+  });
 }
 
 inline SourceDriver::~SourceDriver()
@@ -693,6 +737,13 @@ inline void SourceDriver::Stop()
 {
   // the settings check uses the driver's PTC client: end it before the driver goes
   StopLidarConfigCheck();
+  {
+    std::lock_guard<std::mutex> lock(start_mutex_);
+    if (start_timer_) {
+      start_timer_->cancel();
+      start_timer_.reset();
+    }
+  }
   driver_ptr_->Stop();
 }
 
@@ -714,9 +765,19 @@ inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIR
   }
 }
 
-inline void SourceDriver::SendCorrection(const u8Array_t& msg)
+inline void SourceDriver::SendCorrection()
 {
-  crt_pub_->publish(ToRosMsg(msg));
+  if (!crt_pub_) return;
+  const auto* lidar = driver_ptr_->lidar_ptr_;
+  // The table is stored before this stage of the driver's start is reached, and not
+  // written after it: it is never read here while it is written.
+  if (!lidar->init_finish_[PointCloudParse]) return;
+  const u8Array_t& table = lidar->correction_string_;
+  if (table.empty() || table == sent_correction_) return;
+  sent_correction_ = table;
+  crt_pub_->publish(ToRosMsg(table));
+  RCLCPP_INFO(node_ptr_->get_logger(), "%s: angle correction table of the lidar published (latched), %zu bytes",
+              frame_id_.c_str(), table.size());
 }
 
 inline void SourceDriver::SendImuConfig(const LidarImuData& msg)
