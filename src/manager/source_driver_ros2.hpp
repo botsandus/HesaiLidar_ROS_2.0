@@ -155,6 +155,7 @@ protected:
   // made on a timer of the node instead (see Start()).
   bool require_correction_ = false;
   rclcpp::TimerBase::SharedPtr start_timer_;
+  int start_polls_ = 0;
   std::mutex start_mutex_;
   std::string noise_level_param_name_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr noise_level_cb_handle_;
@@ -712,9 +713,12 @@ inline void SourceDriver::Start()
     const auto* lidar = driver_ptr_->lidar_ptr_;
     const bool failed = lidar->init_finish_[FailInit];
     if (!failed && !lidar->init_finish_[PointCloudParse]) {
-      RCLCPP_WARN_THROTTLE(node_ptr_->get_logger(), *node_ptr_->get_clock(), 10000,
-                           "%s: waiting for the angle correction table of the lidar at %s, no cloud is published until then",
-                           frame_id_.c_str(), device_ip_address_.c_str());
+      // a lidar that answers has its table read well within a second: warn every 10 s (200 polls)
+      if (++start_polls_ % 200 == 0) {
+        RCLCPP_WARN(node_ptr_->get_logger(),
+                    "%s: still waiting for the angle correction table of the lidar at %s after %d s, no cloud is published until then",
+                    frame_id_.c_str(), device_ip_address_.c_str(), start_polls_ / 20);
+      }
       return;
     }
     start_timer_->cancel();
