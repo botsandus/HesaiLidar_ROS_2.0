@@ -103,7 +103,7 @@ lidar:
       ros_recv_packet_topic: /lidar_packets         #Topic used to receive lidar packets from rosbag
       ros_send_packet_topic: /lidar_packets         #Topic used to send lidar raw packets through ROS
       ros_send_point_cloud_topic: /lidar_points     #Topic used to send point cloud through ROS
-      # ros_send_correction_topic: /lidar_corrections #Topic used to send correction through ROS
+      # ros_send_correction_topic: /lidar_corrections #Topic used to send the correction the lidar served through ROS, latched (transient local): sent once, and again only if it changes
       ros_send_imu_topic: /lidar_imu                #Topic used to send lidar imu message
       send_packet_ros: true                         #true: Send packets through ROS 
       send_point_cloud_ros: true                    #true: Send point cloud through ROS    
