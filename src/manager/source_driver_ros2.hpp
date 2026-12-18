@@ -115,7 +115,7 @@ protected:
   void SendCorrection();
   // Used to publish the imu packet
   void SendImuConfig(const LidarImuData& msg);
-  // False when 'max_stamp_offset_s' is set and the stamp is further than that from the host clock.
+  // False when 'max_allowed_stamp_offset_to_host_s' is set and the stamp is further than that from the host clock.
   bool StampNearHostClock(const rclcpp::Time& stamp) const;
 
   // Convert ptp lock offset, status into ROS message
@@ -164,7 +164,7 @@ protected:
   double ptp_utc_tai_offset = 0;
   // The clock of a JT128 can be whole seconds off for some seconds, after power-on and
   // when its PTP master comes back after a fault.
-  double max_stamp_offset_s_ = 0;
+  double max_allowed_stamp_offset_to_host_s_ = 0;
   // Scans not published in a row because of their stamp.
   uint32_t held_back_scans_ = 0;
 
@@ -243,7 +243,7 @@ inline void SourceDriver::Init(const YAML::Node& config)
   yaml_param.GetDriveYamlParam(config, driver_param);
   frame_id_ = driver_param.input_param.frame_id;
   ptp_utc_tai_offset = driver_param.input_param.ptp_utc_tai_offset;
-  YamlRead<double>(config["ros"], "max_stamp_offset_s", max_stamp_offset_s_, 0);
+  YamlRead<double>(config["ros"], "max_allowed_stamp_offset_to_host_s", max_allowed_stamp_offset_to_host_s_, 0);
   require_correction_ = driver_param.input_param.require_correction;
   device_ip_address_ = driver_param.input_param.device_ip_address;
 
@@ -781,8 +781,8 @@ inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIR
   }
   if (!stamp_near_host_clock) {
     if (held_back_scans_++ == 0) {
-      RCLCPP_WARN(node_ptr_->get_logger(), "%s: the lidar's stamps are %.3f s %s the host clock, max_stamp_offset_s is %.3f: no cloud and no IMU is published until they agree",
-                  frame_id_.c_str(), std::abs(delay), delay > 0 ? "behind" : "ahead of", max_stamp_offset_s_);
+      RCLCPP_WARN(node_ptr_->get_logger(), "%s: the lidar's stamps are %.3f s %s the host clock, max_allowed_stamp_offset_to_host_s is %.3f: no cloud and no IMU is published until they agree",
+                  frame_id_.c_str(), std::abs(delay), delay > 0 ? "behind" : "ahead of", max_allowed_stamp_offset_to_host_s_);
     }
   } else if (held_back_scans_ > 0) {
     RCLCPP_INFO(node_ptr_->get_logger(), "%s: the lidar's stamps agree with the host clock, publishing after %u scans held back",
@@ -793,7 +793,7 @@ inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIR
 
 inline bool SourceDriver::StampNearHostClock(const rclcpp::Time& stamp) const
 {
-  return max_stamp_offset_s_ <= 0 || std::abs((node_ptr_->now() - stamp).seconds()) <= max_stamp_offset_s_;
+  return max_allowed_stamp_offset_to_host_s_ <= 0 || std::abs((node_ptr_->now() - stamp).seconds()) <= max_allowed_stamp_offset_to_host_s_;
 }
 
 inline void SourceDriver::SendCorrection()
