@@ -97,6 +97,7 @@ lidar:
       multi_fov_filter_ranges:
     ros:
       ptp_utc_tai_offset: 0.0                       #add utc-tai offset in message header
+      # max_stamp_offset_s: 0.5                     #do not publish a cloud or imu message stamped further than this from the host clock (s); all are published if not set (ROS 2 only)
       ros_frame_id: hesai_lidar                     #Frame id of packet message and point cloud message
       # ros_recv_correction_topic: /lidar_corrections #Topic used to receive corrections file from rosbag
       ros_recv_packet_topic: /lidar_packets         #Topic used to receive lidar packets from rosbag

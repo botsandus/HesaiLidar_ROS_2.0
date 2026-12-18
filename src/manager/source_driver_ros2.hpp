@@ -115,6 +115,8 @@ protected:
   void SendCorrection();
   // Used to publish the imu packet
   void SendImuConfig(const LidarImuData& msg);
+  // False when 'max_stamp_offset_s' is set and the stamp is further than that from the host clock.
+  bool StampNearHostClock(const rclcpp::Time& stamp) const;
 
   // Convert ptp lock offset, status into ROS message
   hesai_ros_driver::msg::Ptp ToRosMsg(const uint8_t& ptp_lock_offset, const u8Array_t& ptp_status);
@@ -160,6 +162,11 @@ protected:
   std::string noise_level_param_name_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr noise_level_cb_handle_;
   double ptp_utc_tai_offset = 0;
+  // The clock of a JT128 can be whole seconds off for some seconds, after power-on and
+  // when its PTP master comes back after a fault.
+  double max_stamp_offset_s_ = 0;
+  // Scans not published in a row because of their stamp.
+  uint32_t held_back_scans_ = 0;
 
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr delay_pub_;
   rclcpp::TimerBase::SharedPtr delay_timer_;
@@ -236,6 +243,7 @@ inline void SourceDriver::Init(const YAML::Node& config)
   yaml_param.GetDriveYamlParam(config, driver_param);
   frame_id_ = driver_param.input_param.frame_id;
   ptp_utc_tai_offset = driver_param.input_param.ptp_utc_tai_offset;
+  YamlRead<double>(config["ros"], "max_stamp_offset_s", max_stamp_offset_s_, 0);
   require_correction_ = driver_param.input_param.require_correction;
   device_ip_address_ = driver_param.input_param.device_ip_address;
 
@@ -761,12 +769,31 @@ inline void SourceDriver::SendPointCloud(const LidarDecodedFrame<LidarPointXYZIR
   auto ros_msg = std::make_unique<sensor_msgs::msg::PointCloud2>(ToRosMsg(msg, frame_id_));
   ArmOrganizedTarget(ros_msg->height, ros_msg->width);
   rclcpp::Time stamp(ros_msg->header.stamp);
-  pub_->publish(std::move(ros_msg));
+  const bool stamp_near_host_clock = StampNearHostClock(stamp);
+  if (stamp_near_host_clock) {
+    pub_->publish(std::move(ros_msg));
+  }
+  // Also for a scan held back, so that ~/delay shows why there is no cloud.
   double delay = (node_ptr_->now() - stamp).seconds();
   {
     std::lock_guard<std::mutex> lock(delay_mutex_);
     delay_samples_.push_back(delay);
   }
+  if (!stamp_near_host_clock) {
+    if (held_back_scans_++ == 0) {
+      RCLCPP_WARN(node_ptr_->get_logger(), "%s: the lidar's stamps are %.3f s %s the host clock, max_stamp_offset_s is %.3f: no cloud and no IMU is published until they agree",
+                  frame_id_.c_str(), std::abs(delay), delay > 0 ? "behind" : "ahead of", max_stamp_offset_s_);
+    }
+  } else if (held_back_scans_ > 0) {
+    RCLCPP_INFO(node_ptr_->get_logger(), "%s: the lidar's stamps agree with the host clock, publishing after %u scans held back",
+                frame_id_.c_str(), held_back_scans_);
+    held_back_scans_ = 0;
+  }
+}
+
+inline bool SourceDriver::StampNearHostClock(const rclcpp::Time& stamp) const
+{
+  return max_stamp_offset_s_ <= 0 || std::abs((node_ptr_->now() - stamp).seconds()) <= max_stamp_offset_s_;
 }
 
 inline void SourceDriver::SendCorrection()
@@ -786,7 +813,10 @@ inline void SourceDriver::SendCorrection()
 
 inline void SourceDriver::SendImuConfig(const LidarImuData& msg)
 {
-  imu_pub_->publish(ToRosMsg(msg));
+  const sensor_msgs::msg::Imu ros_msg = ToRosMsg(msg);
+  if (StampNearHostClock(ros_msg.header.stamp)) {
+    imu_pub_->publish(ros_msg);
+  }
 }
 
 // Asks the parser to build the cloud of the next scan itself, for as many columns
